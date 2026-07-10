@@ -59,6 +59,7 @@
 #include <geometry_msgs/msg/twist_with_covariance_stamped.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <rclcpp_lifecycle/lifecycle_node.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <std_srvs/srv/empty.hpp>
@@ -98,9 +99,12 @@ using MeasurementHistoryDeque = std::deque<MeasurementPtr>;
 using FilterStateHistoryDeque = std::deque<FilterStatePtr>;
 
 template<class T>
-class RosFilter : public rclcpp::Node
+class RosFilter : public rclcpp_lifecycle::LifecycleNode
 {
 public:
+  using CallbackReturn =
+    rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn;
+
   //! @brief Constructor
   //!
   //! The RosFilter constructor makes sure that anyone using
@@ -280,6 +284,26 @@ public:
   //!
   void initialize();
 
+  //! @brief Lifecycle configure transition callback
+  //!
+  CallbackReturn on_configure(const rclcpp_lifecycle::State & state) override;
+
+  //! @brief Lifecycle activate transition callback
+  //!
+  CallbackReturn on_activate(const rclcpp_lifecycle::State & state) override;
+
+  //! @brief Lifecycle deactivate transition callback
+  //!
+  CallbackReturn on_deactivate(const rclcpp_lifecycle::State & state) override;
+
+  //! @brief Lifecycle cleanup transition callback
+  //!
+  CallbackReturn on_cleanup(const rclcpp_lifecycle::State & state) override;
+
+  //! @brief Lifecycle shutdown transition callback
+  //!
+  CallbackReturn on_shutdown(const rclcpp_lifecycle::State & state) override;
+
   //! @brief Callback method for manually setting/resetting the internal pose
   //! estimate
   //! @param[in] msg - The ROS stamped pose with covariance message to take in
@@ -353,6 +377,33 @@ protected:
   //! @brief Clears measurement queue
   //!
   void clearMeasurementQueue();
+
+  //! @brief Releases lifecycle-created ROS resources.
+  //!
+  void releaseRosResources();
+
+  //! @brief Declares a parameter, or returns its existing value on reconfigure.
+  //!
+  template<typename ParameterT>
+  ParameterT declareFilterParameter(
+    const std::string & name, const ParameterT & default_value)
+  {
+    if (this->has_parameter(name)) {
+      return this->get_parameter(name).template get_value<ParameterT>();
+    }
+
+    return this->template declare_parameter<ParameterT>(name, default_value);
+  }
+
+  //! @brief Declares a typed parameter when it has not already been declared.
+  //!
+  void declareFilterParameter(
+    const std::string & name, const rclcpp::ParameterType type)
+  {
+    if (!this->has_parameter(name)) {
+      this->declare_parameter(name, type);
+    }
+  }
 
   //! @brief Adds a diagnostic message to the accumulating map and updates the
   //! error level
@@ -772,12 +823,13 @@ protected:
 
   //! @brief Position publisher
   //!
-  rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr position_pub_;
+  rclcpp_lifecycle::LifecyclePublisher<nav_msgs::msg::Odometry>::SharedPtr
+    position_pub_;
 
   //! Acceleration publisher
   //!
-  rclcpp::Publisher<geometry_msgs::msg::AccelWithCovarianceStamped>::SharedPtr
-    accel_pub_;
+  rclcpp_lifecycle::LifecyclePublisher<
+    geometry_msgs::msg::AccelWithCovarianceStamped>::SharedPtr accel_pub_;
 
   //! @brief Our filter (EKF, UKF, etc.)
   //!

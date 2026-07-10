@@ -17,6 +17,7 @@ endif()
 find_package(ament_cmake REQUIRED)
 find_package(angles REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(rclcpp_lifecycle REQUIRED)
 find_package(diagnostic_msgs REQUIRED)
 find_package(diagnostic_updater REQUIRED)
 find_package(geographic_msgs REQUIRED)
@@ -113,6 +114,7 @@ ament_target_dependencies(
   message_filters
   nav_msgs
   rclcpp
+  rclcpp_lifecycle
   sensor_msgs
   std_msgs
   std_srvs
@@ -131,6 +133,7 @@ target_link_libraries(
 ament_target_dependencies(
   ekf_node
   rclcpp
+  rclcpp_lifecycle
 )
 
 target_link_libraries(
@@ -141,6 +144,7 @@ target_link_libraries(
 ament_target_dependencies(
   ukf_node
   rclcpp
+  rclcpp_lifecycle
 )
 
 target_link_libraries(

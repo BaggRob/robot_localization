@@ -50,7 +50,6 @@ int main(int argc, char ** argv)
   double kappa = filter->declare_parameter("kappa", 0.0);
   double beta = filter->declare_parameter("beta", 2.0);
   filter->getFilter().setConstants(alpha, kappa, beta);
-  filter->initialize();
   rclcpp::spin(filter->get_node_base_interface());
   rclcpp::shutdown();
   return 0;

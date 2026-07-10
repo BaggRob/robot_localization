@@ -59,7 +59,7 @@ using namespace std::chrono_literals;
 
 template<typename T>
 RosFilter<T>::RosFilter(const rclcpp::NodeOptions & options)
-: Node(options.arguments()[0], options),
+: rclcpp_lifecycle::LifecycleNode(options.arguments()[0], options),
   print_diagnostics_(true),
   publish_acceleration_(false),
   publish_transform_(true),
@@ -86,9 +86,6 @@ RosFilter<T>::RosFilter(const rclcpp::NodeOptions & options)
   tf_timeout_(0ns),
   tf_time_offset_(0ns)
 {
-  tf_buffer_ = std::make_unique<tf2_ros::Buffer>(this->get_clock());
-  tf_listener_ = std::make_unique<tf2_ros::TransformListener>(*tf_buffer_);
-
   state_variable_names_.push_back("X");
   state_variable_names_.push_back("Y");
   state_variable_names_.push_back("Z");
@@ -109,6 +106,12 @@ RosFilter<T>::RosFilter(const rclcpp::NodeOptions & options)
 template<typename T>
 RosFilter<T>::~RosFilter()
 {
+  releaseRosResources();
+}
+
+template<typename T>
+void RosFilter<T>::releaseRosResources()
+{
   topic_subs_.clear();
   timer_.reset();
   set_pose_sub_.reset();
@@ -119,9 +122,19 @@ RosFilter<T>::~RosFilter()
   diagnostic_updater_.reset();
   world_transform_broadcaster_.reset();
   set_pose_service_.reset();
+  enable_filter_srv_.reset();
+  toggle_filter_processing_srv_.reset();
   freq_diag_.reset();
   accel_pub_.reset();
   position_pub_.reset();
+  remove_gravitational_acceleration_.clear();
+  last_message_times_.clear();
+  dynamic_diagnostics_.clear();
+  static_diagnostics_.clear();
+
+  if (debug_stream_.is_open()) {
+    debug_stream_.close();
+  }
 }
 
 template<typename T>
@@ -145,7 +158,9 @@ void RosFilter<T>::reset()
   last_published_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
 
   // clear tf buffer to avoid TF_OLD_DATA errors
-  tf_buffer_->clear();
+  if (tf_buffer_) {
+    tf_buffer_->clear();
+  }
 
   // clear last message timestamp, so older messages will be accepted
   last_message_times_.clear();
@@ -759,19 +774,19 @@ void RosFilter<T>::loadParams()
   twist_var_counts[StateMemberVyaw] = 0;
 
   // Determine if we'll be printing diagnostic information
-  print_diagnostics_ = this->declare_parameter("print_diagnostics", false);
+  print_diagnostics_ = this->declareFilterParameter("print_diagnostics", false);
 
   // Check for custom gravitational acceleration value
-  gravitational_acceleration_ = this->declare_parameter(
+  gravitational_acceleration_ = this->declareFilterParameter(
     "gravitational_acceleration",
     gravitational_acceleration_);
 
   // Grab the debug param. If true, the node will produce a LOT of output.
-  bool debug = this->declare_parameter("debug", false);
+  bool debug = this->declareFilterParameter("debug", false);
   std::string debug_out_file = "robot_localization_debug.txt";
   if (debug) {
     try {
-      debug_out_file = this->declare_parameter("debug_out_file", debug_out_file);
+      debug_out_file = this->declareFilterParameter("debug_out_file", debug_out_file);
       debug_stream_.open(debug_out_file.c_str());
 
       // Make sure we succeeded
@@ -791,12 +806,12 @@ void RosFilter<T>::loadParams()
 
   // These params specify the name of the robot's body frame (typically
   // base_link) and odometry frame (typically odom)
-  map_frame_id_ = this->declare_parameter("map_frame", std::string("map"));
-  odom_frame_id_ = this->declare_parameter("odom_frame", std::string("odom"));
-  base_link_frame_id_ = this->declare_parameter(
+  map_frame_id_ = this->declareFilterParameter("map_frame", std::string("map"));
+  odom_frame_id_ = this->declareFilterParameter("odom_frame", std::string("odom"));
+  base_link_frame_id_ = this->declareFilterParameter(
     "base_link_frame",
     std::string("base_link"));
-  base_link_output_frame_id_ = this->declare_parameter(
+  base_link_output_frame_id_ = this->declareFilterParameter(
     "base_link_frame_output",
     base_link_frame_id_);
 
@@ -825,7 +840,7 @@ void RosFilter<T>::loadParams()
    *
    * The default is the latter behavior (broadcast of odom->base_link).
    */
-  world_frame_id_ = this->declare_parameter("world_frame", odom_frame_id_);
+  world_frame_id_ = this->declareFilterParameter("world_frame", odom_frame_id_);
 
   if (map_frame_id_ == odom_frame_id_ ||
     odom_frame_id_ == base_link_frame_id_ ||
@@ -842,7 +857,7 @@ void RosFilter<T>::loadParams()
 
   // Try to resolve tf_prefix
   std::string tf_prefix = "";
-  this->declare_parameter("tf_prefix", rclcpp::PARAMETER_STRING);
+  this->declareFilterParameter("tf_prefix", rclcpp::PARAMETER_STRING);
   if (this->get_parameter("tf_prefix", tf_prefix)) {
     // Append the tf prefix in a tf2-friendly manner
     filter_utilities::appendPrefix(tf_prefix, map_frame_id_);
@@ -853,36 +868,36 @@ void RosFilter<T>::loadParams()
   }
 
   // Whether we're publshing the world_frame->base_link_frame transform
-  publish_transform_ = this->declare_parameter("publish_tf", true);
+  publish_transform_ = this->declareFilterParameter("publish_tf", true);
 
   // Whether we're publishing the acceleration state transform
-  publish_acceleration_ = this->declare_parameter("publish_acceleration", false);
+  publish_acceleration_ = this->declareFilterParameter("publish_acceleration", false);
 
   // Whether we'll allow old measurements to cause a re-publication of the updated state
-  permit_corrected_publication_ = this->declare_parameter("permit_corrected_publication", false);
+  permit_corrected_publication_ = this->declareFilterParameter("permit_corrected_publication", false);
 
   // Transform future dating
-  double offset_tmp = this->declare_parameter("transform_time_offset", 0.0);
+  double offset_tmp = this->declareFilterParameter("transform_time_offset", 0.0);
   tf_time_offset_ = rclcpp::Duration::from_seconds(offset_tmp);
 
   // Transform timeout
-  double timeout_tmp = this->declare_parameter("transform_timeout", 0.0);
+  double timeout_tmp = this->declareFilterParameter("transform_timeout", 0.0);
   tf_timeout_ = rclcpp::Duration::from_seconds(timeout_tmp);
 
   // Update frequency and sensor timeout
-  frequency_ = this->declare_parameter("frequency", 30.0);
+  frequency_ = this->declareFilterParameter("frequency", 30.0);
 
-  predict_to_current_time_ = this->declare_parameter<bool>("predict_to_current_time", false);
+  predict_to_current_time_ = this->declareFilterParameter<bool>("predict_to_current_time", false);
 
-  double sensor_timeout = this->declare_parameter("sensor_timeout", 1.0 / frequency_);
+  double sensor_timeout = this->declareFilterParameter("sensor_timeout", 1.0 / frequency_);
   filter_.setSensorTimeout(rclcpp::Duration::from_seconds(sensor_timeout));
 
   // Determine if we're in 2D mode
-  two_d_mode_ = this->declare_parameter("two_d_mode", false);
+  two_d_mode_ = this->declareFilterParameter("two_d_mode", false);
 
   // Smoothing window size
-  smooth_lagged_data_ = this->declare_parameter("smooth_lagged_data", false);
-  double history_length_double = this->declare_parameter("history_length", 0.0);
+  smooth_lagged_data_ = this->declareFilterParameter("smooth_lagged_data", false);
+  double history_length_double = this->declareFilterParameter("history_length", 0.0);
 
   if (!smooth_lagged_data_ && std::abs(history_length_double) > 0) {
     std::cerr << "Filter history interval of " << history_length_double <<
@@ -898,7 +913,7 @@ void RosFilter<T>::loadParams()
   history_length_ = rclcpp::Duration::from_seconds(std::abs(history_length_double));
 
   // Whether we reset filter on jump back in time
-  reset_on_time_jump_ = this->declare_parameter("reset_on_time_jump", false);
+  reset_on_time_jump_ = this->declareFilterParameter("reset_on_time_jump", false);
 
   // Determine if we're using a control term
   double control_timeout = sensor_timeout;
@@ -908,12 +923,12 @@ void RosFilter<T>::loadParams()
   std::vector<double> deceleration_limits;
   std::vector<double> deceleration_gains;
 
-  use_control_ = this->declare_parameter("use_control", false);
-  stamped_control_ = this->declare_parameter("stamped_control", false);
-  control_timeout = this->declare_parameter("control_timeout", 0.0);
+  use_control_ = this->declareFilterParameter("use_control", false);
+  stamped_control_ = this->declareFilterParameter("stamped_control", false);
+  control_timeout = this->declareFilterParameter("control_timeout", 0.0);
 
   if (use_control_) {
-    this->declare_parameter("control_config", rclcpp::PARAMETER_BOOL_ARRAY);
+    this->declareFilterParameter("control_config", rclcpp::PARAMETER_BOOL_ARRAY);
     if (this->get_parameter("control_config", control_update_vector)) {
       if (control_update_vector.size() != TWIST_SIZE) {
         std::cerr << "Control configuration must be of size " << TWIST_SIZE <<
@@ -929,7 +944,7 @@ void RosFilter<T>::loadParams()
       use_control_ = false;
     }
 
-    this->declare_parameter("acceleration_limits", rclcpp::PARAMETER_DOUBLE_ARRAY);
+    this->declareFilterParameter("acceleration_limits", rclcpp::PARAMETER_DOUBLE_ARRAY);
     if (this->get_parameter("acceleration_limits", acceleration_limits)) {
       if (acceleration_limits.size() != TWIST_SIZE) {
         std::cerr << "Acceleration configuration must be of size " << TWIST_SIZE <<
@@ -945,7 +960,7 @@ void RosFilter<T>::loadParams()
       acceleration_limits.resize(TWIST_SIZE, 1.0);
     }
 
-    this->declare_parameter("acceleration_gains", rclcpp::PARAMETER_DOUBLE_ARRAY);
+    this->declareFilterParameter("acceleration_gains", rclcpp::PARAMETER_DOUBLE_ARRAY);
     if (this->get_parameter("acceleration_gains", acceleration_gains)) {
       const int size = acceleration_gains.size();
       if (size != TWIST_SIZE) {
@@ -959,7 +974,7 @@ void RosFilter<T>::loadParams()
       }
     }
 
-    this->declare_parameter("deceleration_limits", rclcpp::PARAMETER_DOUBLE_ARRAY);
+    this->declareFilterParameter("deceleration_limits", rclcpp::PARAMETER_DOUBLE_ARRAY);
     if (this->get_parameter("deceleration_limits", deceleration_limits)) {
       if (deceleration_limits.size() != TWIST_SIZE) {
         std::cerr << "Deceleration configuration must be of size " << TWIST_SIZE <<
@@ -975,7 +990,7 @@ void RosFilter<T>::loadParams()
       deceleration_limits = acceleration_limits;
     }
 
-    this->declare_parameter("deceleration_gains", rclcpp::PARAMETER_DOUBLE_ARRAY);
+    this->declareFilterParameter("deceleration_gains", rclcpp::PARAMETER_DOUBLE_ARRAY);
     if (this->get_parameter("deceleration_gains", deceleration_gains)) {
       const int size = deceleration_gains.size();
       if (size != TWIST_SIZE) {
@@ -1001,13 +1016,13 @@ void RosFilter<T>::loadParams()
     deceleration_gains.resize(TWIST_SIZE, 1.0);
   }
 
-  bool dynamic_process_noise_covariance = this->declare_parameter(
+  bool dynamic_process_noise_covariance = this->declareFilterParameter(
     "dynamic_process_noise_covariance", false);
   filter_.setUseDynamicProcessNoiseCovariance(
     dynamic_process_noise_covariance);
 
   std::vector<double> initial_state;
-  this->declare_parameter("initial_state", rclcpp::PARAMETER_DOUBLE_ARRAY);
+  this->declareFilterParameter("initial_state", rclcpp::PARAMETER_DOUBLE_ARRAY);
   if (this->get_parameter("initial_state", initial_state)) {
     if (initial_state.size() != STATE_SIZE) {
       std::cerr << "Initial state must be of size " << STATE_SIZE <<
@@ -1021,7 +1036,7 @@ void RosFilter<T>::loadParams()
   }
 
   // Check if the filter should start or not
-  disabled_at_startup_ = this->declare_parameter<bool>("disabled_at_startup", false);
+  disabled_at_startup_ = this->declareFilterParameter<bool>("disabled_at_startup", false);
   enabled_ = !disabled_at_startup_;
 
   // Debugging writes to file
@@ -1097,7 +1112,7 @@ void RosFilter<T>::loadParams()
     ss << "odom" << topic_ind++;
     std::string odom_topic_name = ss.str();
     std::string odom_topic;
-    this->declare_parameter(odom_topic_name, rclcpp::PARAMETER_STRING);
+    this->declareFilterParameter(odom_topic_name, rclcpp::PARAMETER_STRING);
 
     rclcpp::Parameter parameter;
     if (this->get_parameter(odom_topic_name, parameter)) {
@@ -1109,12 +1124,12 @@ void RosFilter<T>::loadParams()
 
     if (more_params) {
       // Determine if we want to integrate this sensor differentially
-      bool differential = this->declare_parameter(
+      bool differential = this->declareFilterParameter(
         odom_topic_name + std::string("_differential"),
         false);
 
       // Determine if we want to integrate this sensor relatively
-      bool relative = this->declare_parameter(odom_topic_name + std::string("_relative"), false);
+      bool relative = this->declareFilterParameter(odom_topic_name + std::string("_relative"), false);
 
       if (relative && differential) {
         std::cerr << "Both " << odom_topic_name << "_differential" <<
@@ -1125,19 +1140,19 @@ void RosFilter<T>::loadParams()
       }
 
       // Check for pose rejection threshold
-      double pose_mahalanobis_thresh = this->declare_parameter(
+      double pose_mahalanobis_thresh = this->declareFilterParameter(
         odom_topic_name +
         std::string("_pose_rejection_threshold"),
         std::numeric_limits<double>::max());
 
       // Check for twist rejection threshold
-      double twist_mahalanobis_thresh = this->declare_parameter(
+      double twist_mahalanobis_thresh = this->declareFilterParameter(
         odom_topic_name +
         std::string("_twist_rejection_threshold"),
         std::numeric_limits<double>::max());
 
       // Set optional custom queue size
-      int queue_size = this->declare_parameter(
+      int queue_size = this->declareFilterParameter(
         odom_topic_name +
         std::string("_queue_size"), 10);
 
@@ -1247,7 +1262,7 @@ void RosFilter<T>::loadParams()
     ss << "pose" << topic_ind++;
     std::string pose_topic_name = ss.str();
     std::string pose_topic;
-    this->declare_parameter(pose_topic_name, rclcpp::PARAMETER_STRING);
+    this->declareFilterParameter(pose_topic_name, rclcpp::PARAMETER_STRING);
 
     rclcpp::Parameter parameter;
     if (this->get_parameter(pose_topic_name, parameter)) {
@@ -1258,12 +1273,12 @@ void RosFilter<T>::loadParams()
     }
 
     if (more_params) {
-      bool differential = this->declare_parameter(
+      bool differential = this->declareFilterParameter(
         pose_topic_name + std::string("_differential"),
         false);
 
       // Determine if we want to integrate this sensor relatively
-      bool relative = this->declare_parameter(
+      bool relative = this->declareFilterParameter(
         pose_topic_name + std::string("_relative"),
         false);
 
@@ -1276,13 +1291,13 @@ void RosFilter<T>::loadParams()
       }
 
       // Check for pose rejection threshold
-      double pose_mahalanobis_thresh = this->declare_parameter(
+      double pose_mahalanobis_thresh = this->declareFilterParameter(
         pose_topic_name +
         std::string("_rejection_threshold"),
         std::numeric_limits<double>::max());
 
       // Set optional custom queue size
-      int queue_size = this->declare_parameter(
+      int queue_size = this->declareFilterParameter(
         pose_topic_name +
         std::string("_queue_size"), 10);
 
@@ -1364,7 +1379,7 @@ void RosFilter<T>::loadParams()
     ss << "twist" << topic_ind++;
     std::string twist_topic_name = ss.str();
     std::string twist_topic;
-    this->declare_parameter(twist_topic_name, rclcpp::PARAMETER_STRING);
+    this->declareFilterParameter(twist_topic_name, rclcpp::PARAMETER_STRING);
 
     rclcpp::Parameter parameter;
     if (this->get_parameter(twist_topic_name, parameter)) {
@@ -1376,13 +1391,13 @@ void RosFilter<T>::loadParams()
 
     if (more_params) {
       // Check for twist rejection threshold
-      double twist_mahalanobis_thresh = this->declare_parameter(
+      double twist_mahalanobis_thresh = this->declareFilterParameter(
         twist_topic_name +
         std::string("_rejection_threshold"),
         std::numeric_limits<double>::max());
 
       // Set optional custom queue size
-      int queue_size = this->declare_parameter(
+      int queue_size = this->declareFilterParameter(
         twist_topic_name +
         std::string("_queue_size"), 10);
 
@@ -1445,7 +1460,7 @@ void RosFilter<T>::loadParams()
     ss << "imu" << topic_ind++;
     std::string imu_topic_name = ss.str();
     std::string imu_topic;
-    this->declare_parameter(imu_topic_name, rclcpp::PARAMETER_STRING);
+    this->declareFilterParameter(imu_topic_name, rclcpp::PARAMETER_STRING);
 
     rclcpp::Parameter parameter;
     if (this->get_parameter(imu_topic_name, parameter)) {
@@ -1456,12 +1471,12 @@ void RosFilter<T>::loadParams()
     }
 
     if (more_params) {
-      bool differential = this->declare_parameter(
+      bool differential = this->declareFilterParameter(
         imu_topic_name + std::string("_differential"),
         false);
 
       // Determine if we want to integrate this sensor relatively
-      bool relative = this->declare_parameter(imu_topic_name + std::string("_relative"), false);
+      bool relative = this->declareFilterParameter(imu_topic_name + std::string("_relative"), false);
 
       if (relative && differential) {
         std::cerr << "Both " << imu_topic_name << "_differential" <<
@@ -1472,7 +1487,7 @@ void RosFilter<T>::loadParams()
       }
 
       // Check for pose rejection threshold
-      double pose_mahalanobis_thresh = this->declare_parameter(
+      double pose_mahalanobis_thresh = this->declareFilterParameter(
         imu_topic_name +
         std::string("_pose_rejection_threshold"),
         std::numeric_limits<double>::max());
@@ -1480,17 +1495,17 @@ void RosFilter<T>::loadParams()
       // Check for angular velocity rejection threshold
       std::string imu_twist_rejection_name =
         imu_topic_name + std::string("_twist_rejection_threshold");
-      double twist_mahalanobis_thresh = this->declare_parameter(
+      double twist_mahalanobis_thresh = this->declareFilterParameter(
         imu_twist_rejection_name,
         std::numeric_limits<double>::max());
 
       // Check for acceleration rejection threshold
-      double accel_mahalanobis_thresh = this->declare_parameter(
+      double accel_mahalanobis_thresh = this->declareFilterParameter(
         imu_topic_name +
         std::string("_linear_acceleration_rejection_threshold"),
         std::numeric_limits<double>::max());
 
-      bool remove_grav_acc = this->declare_parameter(
+      bool remove_grav_acc = this->declareFilterParameter(
         imu_topic_name +
         "_remove_gravitational_acceleration",
         false);
@@ -1498,7 +1513,7 @@ void RosFilter<T>::loadParams()
         remove_grav_acc;
 
       // Set optional custom queue size
-      int queue_size = this->declare_parameter(
+      int queue_size = this->declareFilterParameter(
         imu_topic_name +
         std::string("_queue_size"), 10);
 
@@ -1761,7 +1776,7 @@ void RosFilter<T>::loadParams()
   process_noise_covariance.setZero();
   std::vector<double> process_noise_covar_flat;
 
-  this->declare_parameter("process_noise_covariance", rclcpp::PARAMETER_DOUBLE_ARRAY);
+  this->declareFilterParameter("process_noise_covariance", rclcpp::PARAMETER_DOUBLE_ARRAY);
   if (this->get_parameter(
       "process_noise_covariance",
       process_noise_covar_flat))
@@ -1788,7 +1803,7 @@ void RosFilter<T>::loadParams()
   initial_estimate_error_covariance.setZero();
   std::vector<double> estimate_error_covar_flat;
 
-  this->declare_parameter("initial_estimate_covariance", rclcpp::PARAMETER_DOUBLE_ARRAY);
+  this->declareFilterParameter("initial_estimate_covariance", rclcpp::PARAMETER_DOUBLE_ARRAY);
   if (this->get_parameter(
       "initial_estimate_covariance",
       estimate_error_covar_flat))
@@ -1971,57 +1986,144 @@ void RosFilter<T>::poseCallback(
 template<typename T>
 void RosFilter<T>::initialize()
 {
-  diagnostic_updater_ = std::make_unique<diagnostic_updater::Updater>(
-    shared_from_this());
-  diagnostic_updater_->setHardwareID("none");
+  const rclcpp_lifecycle::State state(0, "manual_initialization");
+  if (on_configure(state) == CallbackReturn::SUCCESS) {
+    on_activate(state);
+  }
+}
 
-  world_transform_broadcaster_ = std::make_shared<tf2_ros::TransformBroadcaster>(
-    shared_from_this());
+template<typename T>
+typename RosFilter<T>::CallbackReturn RosFilter<T>::on_configure(
+  const rclcpp_lifecycle::State & state)
+{
+  (void) state;
 
-  loadParams();
+  try {
+    if (!tf_buffer_) {
+      tf_buffer_ = std::make_unique<tf2_ros::Buffer>(this->get_clock());
+      tf_listener_ = std::make_unique<tf2_ros::TransformListener>(*tf_buffer_);
+    }
 
-  if (print_diagnostics_) {
-    diagnostic_updater_->add(
-      "Filter diagnostic updater", this,
-      &RosFilter<T>::aggregateDiagnostics);
+    diagnostic_updater_ = std::make_unique<diagnostic_updater::Updater>(
+      shared_from_this());
+    diagnostic_updater_->setHardwareID("none");
+
+    world_transform_broadcaster_ = std::make_shared<tf2_ros::TransformBroadcaster>(
+      shared_from_this());
+
+    loadParams();
+
+    if (print_diagnostics_) {
+      diagnostic_updater_->add(
+        "Filter diagnostic updater", this,
+        &RosFilter<T>::aggregateDiagnostics);
+    }
+
+    // Set up the frequency diagnostic
+    min_frequency_ = frequency_ - 2;
+    max_frequency_ = frequency_ + 2;
+    freq_diag_ =
+      std::make_unique<diagnostic_updater::HeaderlessTopicDiagnostic>(
+      "odometry/filtered",
+      *diagnostic_updater_,
+      diagnostic_updater::FrequencyStatusParam(
+        &min_frequency_,
+        &max_frequency_, 0.1, 10));
+
+    last_diag_time_ = this->now();
+
+    // Clear out the transforms
+    world_base_link_trans_msg_.transform =
+      tf2::toMsg(tf2::Transform::getIdentity());
+
+    // Position publisher
+    rclcpp::PublisherOptions publisher_options;
+    publisher_options.qos_overriding_options =
+      rclcpp::QosOverridingOptions::with_default_policies();
+    position_pub_ =
+      this->create_publisher<nav_msgs::msg::Odometry>(
+      "odometry/filtered", rclcpp::QoS(10), publisher_options);
+
+    // Optional acceleration publisher
+    if (publish_acceleration_) {
+      accel_pub_ =
+        this->create_publisher<geometry_msgs::msg::AccelWithCovarianceStamped>(
+        "accel/filtered", rclcpp::QoS(10), publisher_options);
+    }
+  } catch (const std::exception & e) {
+    RCLCPP_ERROR(this->get_logger(), "Failed to configure filter: %s", e.what());
+    releaseRosResources();
+    return CallbackReturn::ERROR;
   }
 
-  // Set up the frequency diagnostic
-  min_frequency_ = frequency_ - 2;
-  max_frequency_ = frequency_ + 2;
-  freq_diag_ =
-    std::make_unique<diagnostic_updater::HeaderlessTopicDiagnostic>(
-    "odometry/filtered",
-    *diagnostic_updater_,
-    diagnostic_updater::FrequencyStatusParam(
-      &min_frequency_,
-      &max_frequency_, 0.1, 10));
+  return CallbackReturn::SUCCESS;
+}
 
-  last_diag_time_ = this->now();
-
-  // Clear out the transforms
-  world_base_link_trans_msg_.transform =
-    tf2::toMsg(tf2::Transform::getIdentity());
-
-  // Position publisher
-  rclcpp::PublisherOptions publisher_options;
-  publisher_options.qos_overriding_options = rclcpp::QosOverridingOptions::with_default_policies();
-  position_pub_ =
-    this->create_publisher<nav_msgs::msg::Odometry>(
-    "odometry/filtered", rclcpp::QoS(10), publisher_options);
-
-  // Optional acceleration publisher
-  if (publish_acceleration_) {
-    accel_pub_ =
-      this->create_publisher<geometry_msgs::msg::AccelWithCovarianceStamped>(
-      "accel/filtered", rclcpp::QoS(10), publisher_options);
+template<typename T>
+typename RosFilter<T>::CallbackReturn RosFilter<T>::on_activate(
+  const rclcpp_lifecycle::State & state)
+{
+  const auto parent_return =
+    rclcpp_lifecycle::LifecycleNode::on_activate(state);
+  if (parent_return != CallbackReturn::SUCCESS) {
+    return parent_return;
   }
 
+  enabled_ = true;
   const std::chrono::duration<double> timespan{1.0 / frequency_};
   timer_ = rclcpp::GenericTimer<rclcpp::VoidCallbackType>::make_shared(
     this->get_clock(), std::chrono::duration_cast<std::chrono::nanoseconds>(timespan),
     std::bind(&RosFilter<T>::periodicUpdate, this), this->get_node_base_interface()->get_context());
   this->get_node_timers_interface()->add_timer(timer_, nullptr);
+
+  return CallbackReturn::SUCCESS;
+}
+
+template<typename T>
+typename RosFilter<T>::CallbackReturn RosFilter<T>::on_deactivate(
+  const rclcpp_lifecycle::State & state)
+{
+  if (timer_) {
+    timer_->cancel();
+    timer_.reset();
+  }
+  enabled_ = false;
+
+  return rclcpp_lifecycle::LifecycleNode::on_deactivate(state);
+}
+
+template<typename T>
+typename RosFilter<T>::CallbackReturn RosFilter<T>::on_cleanup(
+  const rclcpp_lifecycle::State & state)
+{
+  (void) state;
+
+  if (timer_) {
+    timer_->cancel();
+    timer_.reset();
+  }
+  enabled_ = false;
+  reset();
+  releaseRosResources();
+
+  return CallbackReturn::SUCCESS;
+}
+
+template<typename T>
+typename RosFilter<T>::CallbackReturn RosFilter<T>::on_shutdown(
+  const rclcpp_lifecycle::State & state)
+{
+  (void) state;
+
+  if (timer_) {
+    timer_->cancel();
+    timer_.reset();
+  }
+  enabled_ = false;
+  reset();
+  releaseRosResources();
+
+  return CallbackReturn::SUCCESS;
 }
 
 template<typename T>
@@ -2543,7 +2645,7 @@ std::vector<bool> RosFilter<T>::loadUpdateConfig(const std::string & topic_name)
   std::vector<bool> update_vector(STATE_SIZE, 0);
   const std::string topic_config_name = topic_name + "_config";
 
-  update_vector = this->declare_parameter(topic_config_name, update_vector);
+  update_vector = this->declareFilterParameter(topic_config_name, update_vector);
 
   return update_vector;
 }
